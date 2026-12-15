@@ -1,0 +1,112 @@
+@import "tailwindcss";
+
+:root {
+  --bg-canvas: #ffffff;
+  --bg-subtle: #f6f8fa;
+  --bg-elevated: #ffffff;
+  --bg-hover: #eaeef2;
+  --bg-active: #ddf4ff;
+  --border-default: #d0d7de;
+  --border-muted: #e5e9ef;
+  --text-primary: #1f2328;
+  --text-secondary: #59636e;
+  --text-muted: #818b98;
+
+  --toolbar-bg: #24292f;
+  --toolbar-hover: #32383f;
+  --toolbar-border: #3d444d;
+  --toolbar-text: #f0f6fc;
+  --toolbar-muted: #9198a1;
+
+  --accent: #fc6d26;
+  --accent-hover: #e24329;
+  --accent-soft: rgba(252, 109, 38, 0.12);
+
+  --diff-add-bg: #dafbe1;
+  --diff-add-gutter: #aceebb;
+  --diff-add-text: #116329;
+  --diff-del-bg: #ffebe9;
+  --diff-del-gutter: #ffcecb;
+  --diff-del-text: #82071e;
+  --diff-hunk-bg: #ddf4ff;
+  --diff-hunk-text: #0969da;
+}
+
+.dark {
+  --bg-canvas: #0d1117;
+  --bg-subtle: #161b22;
+  --bg-elevated: #1c2128;
+  --bg-hover: #21262d;
+  --bg-active: rgba(56, 139, 253, 0.16);
+  --border-default: #30363d;
+  --border-muted: #21262d;
+  --text-primary: #e6edf3;
+  --text-secondary: #8b949e;
+  --text-muted: #6e7681;
+
+  --toolbar-bg: #161b22;
+  --toolbar-hover: #21262d;
+  --toolbar-border: #30363d;
+  --toolbar-text: #e6edf3;
+  --toolbar-muted: #8b949e;
+
+  --accent: #fc6d26;
+  --accent-hover: #ff7f3f;
+  --accent-soft: rgba(252, 109, 38, 0.16);
+
+  --diff-add-bg: rgba(46, 160, 67, 0.18);
+  --diff-add-gutter: rgba(46, 160, 67, 0.32);
+  --diff-add-text: #7ee787;
+  --diff-del-bg: rgba(248, 81, 73, 0.18);
+  --diff-del-gutter: rgba(248, 81, 73, 0.32);
+  --diff-del-text: #ffa198;
+  --diff-hunk-bg: rgba(56, 139, 253, 0.15);
+  --diff-hunk-text: #79c0ff;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif;
+  font-size: 13px;
+}
+
+.app-drag {
+  -webkit-app-region: drag;
+}
+
+.app-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+.font-mono-code {
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+}
+
+/* Custom subtle scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(128, 128, 128, 0.3);
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(128, 128, 128, 0.5);
+}
