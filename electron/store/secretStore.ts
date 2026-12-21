@@ -1,7 +1,48 @@
 import { app, safeStorage } from 'electron';
+import { spawnSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+
+let cachedMacAdhoc: boolean | null = null;
+
+/**
+ * On macOS, unsigned or ad-hoc signed .app bundles (dev builds or local unsigned
+ * `electron-builder` packages without an Apple Developer ID certificate) cannot be
+ * permanently trusted by macOS Keychain ACLs, causing macOS to prompt for the login
+ * keychain password on EVERY launch.
+ *
+ * Returns true when running on macOS without a real Apple Team ID code signature.
+ */
+export function isMacAdhocOrUnsigned(): boolean {
+  if (process.platform !== 'darwin') return false;
+  if (cachedMacAdhoc !== null) return cachedMacAdhoc;
+
+  try {
+    // Resolve enclosing .app bundle path from process.execPath
+    // e.g. .../GitLab Desktop.app/Contents/MacOS/GitLab Desktop -> .../GitLab Desktop.app
+    const marker = '.app/';
+    const idx = process.execPath.indexOf(marker);
+    const target = idx !== -1 ? process.execPath.slice(0, idx + 4) : process.execPath;
+
+    const res = spawnSync('/usr/bin/codesign', ['-dv', target], {
+      encoding: 'utf8',
+    });
+    const output = `${res.stdout ?? ''}\n${res.stderr ?? ''}`;
+    if (res.status !== 0 && !output.includes('TeamIdentifier=')) {
+      cachedMacAdhoc = true;
+      return true;
+    }
+
+    const isAdhoc = /Signature=adhoc/i.test(output) || /TeamIdentifier=not set/i.test(output);
+    cachedMacAdhoc = isAdhoc;
+    return isAdhoc;
+  } catch {
+    // Conservative default on macOS if codesign check fails: assume ad-hoc to prevent endless prompts
+    cachedMacAdhoc = true;
+    return true;
+  }
+}
 
 export interface AccountCredential {
   authType: 'pat' | 'oauth';
@@ -19,19 +60,34 @@ interface StoredSecret {
 type SecretMap = Record<string, StoredSecret>;
 
 /**
- * Stores GitLab PATs and OAuth2 tokens (including refresh tokens) encrypted at rest.
- * Uses Electron's safeStorage (macOS Keychain, Windows DPAPI, Linux Secret Service)
- * whenever available, with an AES-256-GCM local-key fallback for headless Linux environments.
+ * Stores GitLab PATs, OAuth2 tokens, and external registry credentials encrypted at rest.
+ * Uses Electron's safeStorage (OS Keychain / DPAPI / Secret Service) when the app has a
+ * stable trusted signature, and falls back to AES-256-GCM with an owner-only (0600) local
+ * key on headless Linux or unsigned/ad-hoc macOS builds so macOS Keychain never prompts on
+ * every app launch.
  */
 export class SecretStore {
   private secretsPath: string;
   private keyPath: string;
+  private avoidSafeStorage: boolean;
   private cache: SecretMap | null = null;
 
-  constructor(baseDir?: string) {
+  constructor(baseDir?: string, options?: { avoidSafeStorage?: boolean }) {
     const dir = baseDir ?? app.getPath('userData');
     this.secretsPath = path.join(dir, 'gitlab-desktop-secrets.json');
     this.keyPath = path.join(dir, '.gitlab-desktop-local.key');
+    this.avoidSafeStorage = options?.avoidSafeStorage ?? isMacAdhocOrUnsigned();
+  }
+
+  static hasSafeStorageEntries(baseDir: string): boolean {
+    try {
+      const secretsPath = path.join(baseDir, 'gitlab-desktop-secrets.json');
+      if (!fs.existsSync(secretsPath)) return false;
+      const parsed = JSON.parse(fs.readFileSync(secretsPath, 'utf8')) as SecretMap;
+      return Object.values(parsed).some((entry) => entry && entry.mode === 'safeStorage');
+    } catch {
+      return false;
+    }
   }
 
   private ensureDir(): void {
@@ -73,11 +129,7 @@ export class SecretStore {
     });
   }
 
-  private encryptRaw(plaintext: string): StoredSecret {
-    if (safeStorage && safeStorage.isEncryptionAvailable()) {
-      const encrypted = safeStorage.encryptString(plaintext).toString('base64');
-      return { mode: 'safeStorage', payload: encrypted };
-    }
+  private encryptAes(plaintext: string): StoredSecret {
     const key = this.getFallbackKey();
     const iv = crypto.randomBytes(12);
     const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
@@ -85,6 +137,38 @@ export class SecretStore {
     const tag = cipher.getAuthTag();
     const combined = Buffer.concat([iv, tag, enc]).toString('base64');
     return { mode: 'aes', payload: combined };
+  }
+
+  private encryptRaw(plaintext: string): StoredSecret {
+    if (!this.avoidSafeStorage && safeStorage && safeStorage.isEncryptionAvailable()) {
+      const encrypted = safeStorage.encryptString(plaintext).toString('base64');
+      return { mode: 'safeStorage', payload: encrypted };
+    }
+    return this.encryptAes(plaintext);
+  }
+
+  /**
+   * One-time migration for ad-hoc/unsigned macOS builds: decrypts any existing
+   * `safeStorage` entries and re-encrypts them with `aes` so future launches can
+   * run with `--use-mock-keychain` and never trigger the macOS Keychain prompt again.
+   */
+  migrateSafeStorageToAes(): number {
+    if (!this.avoidSafeStorage) return 0;
+    const map = this.load();
+    let migrated = 0;
+    for (const [id, entry] of Object.entries(map)) {
+      if (entry && entry.mode === 'safeStorage') {
+        const plain = this.decryptRaw(entry);
+        if (plain !== null) {
+          map[id] = this.encryptAes(plain);
+          migrated++;
+        }
+      }
+    }
+    if (migrated > 0) {
+      this.persist();
+    }
+    return migrated;
   }
 
   private decryptRaw(entry: StoredSecret): string | null {

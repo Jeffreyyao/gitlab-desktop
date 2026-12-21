@@ -2,7 +2,7 @@ import { app, BrowserWindow, Menu, nativeImage, screen, shell } from 'electron';
 import fs from 'fs';
 import path from 'path';
 import { ConfigStore } from './store/configStore';
-import { SecretStore } from './store/secretStore';
+import { isMacAdhocOrUnsigned, SecretStore } from './store/secretStore';
 import { registerIpcHandlers } from './ipc/handlers';
 import type { WindowBounds } from './types';
 
@@ -10,6 +10,16 @@ const DEFAULT_WINDOW_WIDTH = 1020;
 const DEFAULT_WINDOW_HEIGHT = 680;
 const MIN_WINDOW_WIDTH = 780;
 const MIN_WINDOW_HEIGHT = 520;
+
+app.setName('GitLab Desktop');
+
+// On unsigned / ad-hoc signed macOS builds, prevent Chromium & Electron from repeatedly
+// prompting for the "GitLab Desktop Safe Storage" login keychain password on every launch.
+// If legacy safeStorage entries exist, allow one final unlock to auto-migrate them to AES-256-GCM.
+const macAdhoc = isMacAdhocOrUnsigned();
+if (macAdhoc && !SecretStore.hasSafeStorageEntries(app.getPath('userData'))) {
+  app.commandLine.appendSwitch('use-mock-keychain');
+}
 
 let mainWindow: BrowserWindow | null = null;
 let sharedConfigStore: ConfigStore | null = null;
@@ -164,9 +174,9 @@ function createMenu(): void {
     ...(isMac
       ? [
           {
-            label: app.name,
+            label: 'GitLab Desktop',
             submenu: [
-              { role: 'about' as const },
+              { role: 'about' as const, label: 'About GitLab Desktop' },
               { type: 'separator' as const },
               { role: 'services' as const },
               { type: 'separator' as const },
@@ -219,17 +229,31 @@ function createMenu(): void {
 
 app.whenReady().then(() => {
   app.setName('GitLab Desktop');
-  if (process.platform === 'darwin' && app.dock) {
-    const iconPath = resolveAppIconPath();
-    if (iconPath) {
-      const dockIcon = nativeImage.createFromPath(iconPath);
-      if (!dockIcon.isEmpty()) {
-        app.dock.setIcon(dockIcon);
-      }
+
+// On unsigned / ad-hoc signed macOS builds, prevent Chromium & Electron from repeatedly
+// prompting for the "GitLab Desktop Safe Storage" login keychain password on every launch.
+// If legacy safeStorage entries exist, allow one final unlock to auto-migrate them to AES-256-GCM.
+const macAdhoc = isMacAdhocOrUnsigned();
+if (macAdhoc && !SecretStore.hasSafeStorageEntries(app.getPath('userData'))) {
+  app.commandLine.appendSwitch('use-mock-keychain');
+}
+  const iconPath = resolveAppIconPath();
+  app.setAboutPanelOptions({
+    applicationName: 'GitLab Desktop',
+    applicationVersion: app.getVersion(),
+    iconPath,
+  });
+  if (process.platform === 'darwin' && app.dock && iconPath) {
+    const dockIcon = nativeImage.createFromPath(iconPath);
+    if (!dockIcon.isEmpty()) {
+      app.dock.setIcon(dockIcon);
     }
   }
   sharedConfigStore = new ConfigStore();
-  const secretStore = new SecretStore();
+  const secretStore = new SecretStore(undefined, { avoidSafeStorage: macAdhoc });
+  if (macAdhoc) {
+    secretStore.migrateSafeStorageToAes();
+  }
 
   registerIpcHandlers(sharedConfigStore, secretStore, () => mainWindow);
   createMenu();
