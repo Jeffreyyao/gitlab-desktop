@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   Camera,
   Check,
   CheckCircle2,
@@ -9,6 +10,7 @@ import {
   ImageDown,
   KeyRound,
   Loader2,
+  LogIn,
   Plus,
   RefreshCw,
   ShieldAlert,
@@ -32,10 +34,21 @@ const COLOR_SWATCHES = ['#FC6D26', '#6E49CB', '#1F75CB', '#108548', '#D93870', '
 type SignInMethod = 'oauth' | 'pat' | 'glab';
 
 export const AccountManagerModal: React.FC = () => {
-  const { config, setConfig, setActiveModal, switchActiveAccount, pushToast } = useAppStore();
+  const {
+    config,
+    expiredAccounts,
+    accountManagerFocusInstanceId,
+    setConfig,
+    setActiveModal,
+    switchActiveAccount,
+    clearAccountExpired,
+    openSessionExpiredPrompt,
+    refreshGitLabData,
+    pushToast,
+  } = useAppStore();
 
   const [selectedInstanceId, setSelectedInstanceId] = useState<string>(
-    config?.activeInstanceId ?? config?.instances[0]?.id ?? ''
+    accountManagerFocusInstanceId ?? config?.activeInstanceId ?? config?.instances[0]?.id ?? ''
   );
 
   // Add Domain form state
@@ -185,11 +198,13 @@ export const AccountManagerModal: React.FC = () => {
       return;
     }
     setConfig(res.data.config);
+    clearAccountExpired(res.data.account.id);
     setOauthLabel('');
     pushToast(
       'success',
       `Signed in via Browser as @${res.data.account.username} on ${selectedInstance.host}`
     );
+    void refreshGitLabData();
   };
 
   const handleCancelOAuth = async () => {
@@ -212,9 +227,11 @@ export const AccountManagerModal: React.FC = () => {
       return;
     }
     setConfig(res.data.config);
+    clearAccountExpired(res.data.account.id);
     setTokenInput('');
     setLabelInput('');
     pushToast('success', `Signed in as @${res.data.account.username} on ${selectedInstance.host}`);
+    void refreshGitLabData();
   };
 
   const handleImportGlab = async (hosts?: string[]) => {
@@ -228,10 +245,16 @@ export const AccountManagerModal: React.FC = () => {
     }
     setConfig(res.data.config);
     if (res.data.imported > 0) {
+      for (const acc of res.data.config.accounts) {
+        if (expiredAccounts[acc.id]) {
+          clearAccountExpired(acc.id);
+        }
+      }
       pushToast(
         'success',
         `Imported ${res.data.imported} GitLab account${res.data.imported === 1 ? '' : 's'} from glab CLI`
       );
+      void refreshGitLabData();
     }
     if (res.data.errors.length > 0) {
       pushToast('error', `Some imports failed: ${res.data.errors[0]}`);
@@ -250,6 +273,7 @@ export const AccountManagerModal: React.FC = () => {
       return;
     }
     setConfig(res.data.config);
+    clearAccountExpired(res.data.account.id);
     pushToast('success', `Verified @${res.data.account.username}`);
   };
 
@@ -537,12 +561,17 @@ export const AccountManagerModal: React.FC = () => {
                   <div className="space-y-2">
                     {instanceAccounts.map((acc) => {
                       const isActive = config.activeAccountId === acc.id;
+                      const isExpired = Boolean(expiredAccounts[acc.id]);
                       return (
                         <div
                           key={acc.id}
                           className="flex items-center justify-between gap-3 rounded-lg border p-3"
                           style={{
-                            borderColor: isActive ? '#fc6d26' : 'var(--border-default)',
+                            borderColor: isExpired
+                              ? 'rgba(245, 158, 11, 0.7)'
+                              : isActive
+                                ? '#fc6d26'
+                                : 'var(--border-default)',
                             backgroundColor: 'var(--bg-canvas)',
                           }}
                         >
@@ -559,6 +588,7 @@ export const AccountManagerModal: React.FC = () => {
                                 color={selectedInstance.color}
                                 sizeClass="h-9 w-9"
                                 textClass="text-[12px]"
+                                ringClass={isExpired ? 'ring-2 ring-amber-500' : undefined}
                               />
                               <span className="absolute inset-0 flex items-center justify-center rounded-full bg-black/55 text-white opacity-0 transition-opacity group-hover:opacity-100">
                                 <Camera className="h-3.5 w-3.5" />
@@ -570,6 +600,12 @@ export const AccountManagerModal: React.FC = () => {
                                 <span className="font-normal" style={{ color: 'var(--text-muted)' }}>
                                   @{acc.username}
                                 </span>
+                                {isExpired && (
+                                  <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-[1px] text-[10px] font-semibold text-amber-600 dark:text-amber-400">
+                                    <AlertTriangle className="h-2.5 w-2.5" />
+                                    Session expired
+                                  </span>
+                                )}
                                 <span
                                   className="rounded px-1.5 py-[1px] text-[10px] font-medium"
                                   style={{
@@ -607,7 +643,16 @@ export const AccountManagerModal: React.FC = () => {
                           </div>
 
                           <div className="flex shrink-0 items-center gap-1.5">
-                            {isActive ? (
+                            {isExpired ? (
+                              <button
+                                type="button"
+                                onClick={() => openSessionExpiredPrompt(acc.id)}
+                                className="inline-flex h-7 items-center gap-1 rounded-md bg-[#fc6d26] px-2.5 text-[11px] font-semibold text-white hover:bg-[#e24329]"
+                              >
+                                <LogIn className="h-3 w-3" />
+                                <span>Sign In Again</span>
+                              </button>
+                            ) : isActive ? (
                               <span className="inline-flex h-7 items-center gap-1 rounded-md bg-emerald-500/15 px-2 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
                                 <CheckCircle2 className="h-3.5 w-3.5" />
                                 Active

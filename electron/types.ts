@@ -533,8 +533,24 @@ export interface GitLabPipelineSchedule {
   };
 }
 
+export interface SessionExpiredEvent {
+  accountId: string;
+  instanceId: string;
+  username?: string;
+  accountName?: string;
+  instanceName?: string;
+  host?: string;
+  authType?: 'pat' | 'oauth';
+  reason: string;
+  detail?: string;
+  detectedAt: string;
+  silent?: boolean;
+}
+
 export interface ActionResult<T = void> {
   ok: boolean;
   data?: T;
   error?: string;
+  errorCode?: 'AUTH_EXPIRED';
+  authExpired?: SessionExpiredEvent;
 }

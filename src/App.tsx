@@ -1,9 +1,11 @@
 import React, { useEffect } from 'react';
 import {
+  AlertTriangle,
   Download,
   FolderOpen,
   FolderPlus,
   Globe,
+  LogIn,
   ShieldCheck,
   Users,
   X,
@@ -26,6 +28,7 @@ import { CreateBranchModal } from './components/modals/CreateBranchModal';
 import { CreateMRModal } from './components/modals/CreateMRModal';
 import { SettingsModal } from './components/modals/SettingsModal';
 import { RepoAccountModal } from './components/modals/RepoAccountModal';
+import { SessionExpiredModal } from './components/modals/SessionExpiredModal';
 
 const WelcomeView: React.FC = () => {
   const { config, setConfig, setActiveModal, pushToast, refreshRepo } = useAppStore();
@@ -185,8 +188,13 @@ export const App: React.FC = () => {
     activeWorkspace,
     sidebarTab,
     activeModal,
+    expiredAccounts,
+    sessionExpiredPrompt,
+    authRevision,
     toasts,
     dismissToast,
+    reportSessionExpired,
+    openSessionExpiredPrompt,
     init,
     refreshRepo,
   } = useAppStore();
@@ -196,6 +204,18 @@ export const App: React.FC = () => {
   useEffect(() => {
     void init();
   }, [init]);
+
+  // Subscribe to main-process session expiration events
+  useEffect(() => {
+    const unsubscribe = window.gitlabDesktop?.onSessionExpired?.((event) => {
+      if (event && event.accountId) {
+        reportSessionExpired(event);
+      }
+    });
+    return () => {
+      unsubscribe?.();
+    };
+  }, [reportSessionExpired]);
 
   // Apply light/dark/system theme class to <html>
   useEffect(() => {
@@ -223,9 +243,58 @@ export const App: React.FC = () => {
 
   const activeRepo = config?.repositories.find((r) => r.id === config.activeRepositoryId) ?? null;
 
+  // Determine if the active account or active repo's bound account currently has an expired session
+  const bannerExpiredEvent = (() => {
+    if (sessionExpiredPrompt) return null;
+    if (config?.activeAccountId && expiredAccounts[config.activeAccountId]) {
+      return expiredAccounts[config.activeAccountId];
+    }
+    if (activeRepo?.accountId && expiredAccounts[activeRepo.accountId]) {
+      return expiredAccounts[activeRepo.accountId];
+    }
+    const anyExpired = Object.values(expiredAccounts)[0];
+    return anyExpired ?? null;
+  })();
+
+  const bannerAccount = bannerExpiredEvent
+    ? config?.accounts.find((a) => a.id === bannerExpiredEvent.accountId) ?? null
+    : null;
+  const bannerInstance = bannerExpiredEvent
+    ? config?.instances.find(
+        (i) => i.id === (bannerAccount?.instanceId ?? bannerExpiredEvent.instanceId)
+      ) ?? null
+    : null;
+
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden">
       <TitleBar />
+
+      {/* Persistent Session Expired Banner when prompt was dismissed */}
+      {bannerExpiredEvent && (
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-amber-500/35 bg-amber-500/12 px-4 py-2 text-[12px] text-amber-900 dark:text-amber-200">
+          <div className="flex min-w-0 items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-500" />
+            <span className="truncate">
+              <strong>Session expired</strong>
+              {bannerAccount || bannerExpiredEvent.username
+                ? ` for @${bannerAccount?.username ?? bannerExpiredEvent.username}`
+                : ''}
+              {bannerInstance || bannerExpiredEvent.host
+                ? ` on ${bannerInstance?.host ?? bannerExpiredEvent.host}`
+                : ''}
+              . Sign in again to restore GitLab access.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => openSessionExpiredPrompt(bannerExpiredEvent.accountId)}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-md bg-[#fc6d26] px-3 py-1 text-[11.5px] font-semibold text-white transition-colors hover:bg-[#e24329]"
+          >
+            <LogIn className="h-3.5 w-3.5" />
+            <span>Sign In Again</span>
+          </button>
+        </div>
+      )}
 
       {loadingConfig ? (
         <div
@@ -238,13 +307,13 @@ export const App: React.FC = () => {
         <div className="flex flex-1 overflow-hidden">
           <ActivityRail />
           {activeWorkspace === 'groups' ? (
-            <GroupsProjectsView />
+            <GroupsProjectsView key={`groups-${authRevision}`} />
           ) : activeWorkspace === 'pipelines' ? (
-            <PipelinesView />
+            <PipelinesView key={`pipelines-${authRevision}`} />
           ) : activeWorkspace === 'mergeRequests' ? (
-            <MergeRequestsView />
+            <MergeRequestsView key={`mrs-${authRevision}`} />
           ) : activeWorkspace === 'registry' ? (
-            <RegistryView />
+            <RegistryView key={`registry-${authRevision}`} />
           ) : !activeRepo ? (
             <WelcomeView />
           ) : (
@@ -264,6 +333,7 @@ export const App: React.FC = () => {
       {activeModal === 'createMR' && <CreateMRModal />}
       {activeModal === 'settings' && <SettingsModal />}
       {activeModal === 'repoAccount' && <RepoAccountModal />}
+      {sessionExpiredPrompt && <SessionExpiredModal />}
 
       {/* Toast Notifications */}
       {toasts.length > 0 && (

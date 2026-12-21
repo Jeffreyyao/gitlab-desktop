@@ -10,8 +10,21 @@ import type {
   GitLabPipeline,
   GitLabPipelineJob,
   RepoStatus,
+  SessionExpiredEvent,
   StashEntry,
 } from '../types';
+
+const SESSION_EXPIRED_TOAST_PATTERNS: RegExp[] = [
+  /^Your GitLab (?:login session|OAuth session|access token|Personal Access Token) /i,
+  /^Stored login credentials are missing/i,
+  /^Stored credential could not be decrypted/i,
+  /^Account credentials (?:not found|missing)/i,
+  /^OAuth (?:session expired|Client ID is missing)/i,
+];
+
+function isNormalizedSessionExpiredMessage(message: string): boolean {
+  return SESSION_EXPIRED_TOAST_PATTERNS.some((re) => re.test(message.trim()));
+}
 
 export type ActiveWorkspace = 'git' | 'groups' | 'pipelines' | 'mergeRequests' | 'registry';
 
@@ -93,8 +106,16 @@ interface AppState {
   selectedMrTarget: SelectedMrTarget | null;
   selectedRegistryTarget: SelectedRegistryTarget | null;
   activeModal: ActiveModal;
+  accountManagerFocusInstanceId: string | null;
   openDropdown: null | 'repo' | 'branch' | 'account';
   toasts: ToastItem[];
+
+  // Session expiration & re-login state
+  expiredAccounts: Record<string, SessionExpiredEvent>;
+  dismissedExpiredAccounts: Record<string, boolean>;
+  sessionExpiredPrompt: SessionExpiredEvent | null;
+  lastSessionExpiredAt: number;
+  authRevision: number;
 
   // Actions
   init: () => Promise<void>;
@@ -124,9 +145,15 @@ interface AppState {
   openProjectMergeRequests: (target: SelectedMrTarget) => void;
   openProjectRegistry: (target: SelectedRegistryTarget) => void;
   setActiveModal: (modal: ActiveModal) => void;
+  openAccountManagerForInstance: (instanceId: string | null) => void;
   setOpenDropdown: (dropdown: null | 'repo' | 'branch' | 'account') => void;
   pushToast: (kind: ToastItem['kind'], message: string) => void;
   dismissToast: (id: string) => void;
+
+  reportSessionExpired: (event: SessionExpiredEvent) => void;
+  openSessionExpiredPrompt: (accountId: string) => void;
+  dismissSessionExpiredPrompt: () => void;
+  clearAccountExpired: (accountId: string) => void;
 }
 
 const api = () => window.gitlabDesktop;
@@ -165,10 +192,27 @@ export const useAppStore = create<AppState>((set, get) => ({
   selectedMrTarget: null,
   selectedRegistryTarget: null,
   activeModal: null,
+  accountManagerFocusInstanceId: null,
   openDropdown: null,
   toasts: [],
 
+  expiredAccounts: {},
+  dismissedExpiredAccounts: {},
+  sessionExpiredPrompt: null,
+  lastSessionExpiredAt: 0,
+  authRevision: 0,
+
   pushToast: (kind, message) => {
+    const state = get();
+    if (
+      kind === 'error' &&
+      isNormalizedSessionExpiredMessage(message) &&
+      (state.sessionExpiredPrompt !== null ||
+        Object.keys(state.expiredAccounts).length > 0 ||
+        Date.now() - state.lastSessionExpiredAt < 2000)
+    ) {
+      return;
+    }
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     set((s) => ({ toasts: [...s.toasts.slice(-3), { id, kind, message }] }));
     setTimeout(() => {
@@ -180,7 +224,125 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
   },
 
-  setConfig: (config) => set({ config }),
+  setConfig: (config) => {
+    const validIds = new Set(config.accounts.map((a) => a.id));
+    set((s) => {
+      const nextExpired: Record<string, SessionExpiredEvent> = {};
+      for (const [id, ev] of Object.entries(s.expiredAccounts)) {
+        if (validIds.has(id)) nextExpired[id] = ev;
+      }
+      const nextDismissed: Record<string, boolean> = {};
+      for (const [id, val] of Object.entries(s.dismissedExpiredAccounts)) {
+        if (validIds.has(id)) nextDismissed[id] = val;
+      }
+      const nextPrompt =
+        s.sessionExpiredPrompt && validIds.has(s.sessionExpiredPrompt.accountId)
+          ? s.sessionExpiredPrompt
+          : null;
+      return {
+        config,
+        expiredAccounts: nextExpired,
+        dismissedExpiredAccounts: nextDismissed,
+        sessionExpiredPrompt: nextPrompt,
+      };
+    });
+  },
+
+  reportSessionExpired: (event) => {
+    set((s) => {
+      const nextExpired = {
+        ...s.expiredAccounts,
+        [event.accountId]: event,
+      };
+      const alreadyDismissed = Boolean(s.dismissedExpiredAccounts[event.accountId]);
+      const shouldSuppressModal = Boolean(event.silent && alreadyDismissed);
+      const nextPrompt = shouldSuppressModal
+        ? s.sessionExpiredPrompt
+        : s.sessionExpiredPrompt?.accountId === event.accountId
+          ? { ...s.sessionExpiredPrompt, ...event }
+          : event;
+
+      return {
+        expiredAccounts: nextExpired,
+        sessionExpiredPrompt: nextPrompt,
+        openDropdown: shouldSuppressModal ? s.openDropdown : null,
+        lastSessionExpiredAt: Date.now(),
+      };
+    });
+  },
+
+  openSessionExpiredPrompt: (accountId) => {
+    const { expiredAccounts, config } = get();
+    const existing = expiredAccounts[accountId];
+    if (existing) {
+      set((s) => {
+        const nextDismissed = { ...s.dismissedExpiredAccounts };
+        delete nextDismissed[accountId];
+        return {
+          dismissedExpiredAccounts: nextDismissed,
+          sessionExpiredPrompt: { ...existing, silent: false },
+          openDropdown: null,
+        };
+      });
+      return;
+    }
+    const account = config?.accounts.find((a) => a.id === accountId);
+    if (!account) return;
+    const instance = config?.instances.find((i) => i.id === account.instanceId);
+    const synthetic: SessionExpiredEvent = {
+      accountId: account.id,
+      instanceId: account.instanceId,
+      username: account.username,
+      accountName: account.name,
+      instanceName: instance?.name,
+      host: instance?.host,
+      authType: account.authType,
+      reason: 'Your GitLab login session has expired. Please sign in again.',
+      detectedAt: new Date().toISOString(),
+      silent: false,
+    };
+    set((s) => {
+      const nextDismissed = { ...s.dismissedExpiredAccounts };
+      delete nextDismissed[accountId];
+      return {
+        expiredAccounts: { ...s.expiredAccounts, [accountId]: synthetic },
+        dismissedExpiredAccounts: nextDismissed,
+        sessionExpiredPrompt: synthetic,
+        openDropdown: null,
+      };
+    });
+  },
+
+  dismissSessionExpiredPrompt: () => {
+    set((s) => {
+      const current = s.sessionExpiredPrompt;
+      if (!current) return s;
+      return {
+        sessionExpiredPrompt: null,
+        dismissedExpiredAccounts: {
+          ...s.dismissedExpiredAccounts,
+          [current.accountId]: true,
+        },
+      };
+    });
+  },
+
+  clearAccountExpired: (accountId) => {
+    set((s) => {
+      const nextExpired = { ...s.expiredAccounts };
+      delete nextExpired[accountId];
+      const nextDismissed = { ...s.dismissedExpiredAccounts };
+      delete nextDismissed[accountId];
+      const nextPrompt =
+        s.sessionExpiredPrompt?.accountId === accountId ? null : s.sessionExpiredPrompt;
+      return {
+        expiredAccounts: nextExpired,
+        dismissedExpiredAccounts: nextDismissed,
+        sessionExpiredPrompt: nextPrompt,
+        authRevision: s.authRevision + 1,
+      };
+    });
+  },
 
   init: async () => {
     set({ loadingConfig: true });
@@ -189,6 +351,19 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({ config, loadingConfig: false });
       if (config.activeRepositoryId) {
         await get().refreshRepo();
+      }
+      // Proactively check the active account session on launch (silent on offline/network errors)
+      if (config.activeAccountId) {
+        const activeId = config.activeAccountId;
+        void api()
+          .revalidateAccount(activeId, { silent: true })
+          .then((res) => {
+            if (res.ok && res.data) {
+              get().setConfig(res.data.config);
+            } else if (!res.ok && res.authExpired) {
+              get().reportSessionExpired(res.authExpired);
+            }
+          });
       }
       // Background-heal any non-cached account avatars from earlier logins
       if (config.accounts.some((a) => !a.avatarUrl || !a.avatarUrl.startsWith('data:image/'))) {
@@ -251,6 +426,21 @@ export const useAppStore = create<AppState>((set, get) => ({
         ? `Switched to @${acc.username} on ${inst?.name ?? inst?.host}`
         : `Switched domain to ${inst?.name ?? inst?.host}`
     );
+    if (acc) {
+      if (get().expiredAccounts[acc.id]) {
+        get().openSessionExpiredPrompt(acc.id);
+      } else {
+        void api()
+          .revalidateAccount(acc.id, { silent: true })
+          .then((checkRes) => {
+            if (checkRes.ok && checkRes.data) {
+              get().setConfig(checkRes.data.config);
+            } else if (!checkRes.ok && checkRes.authExpired) {
+              get().reportSessionExpired(checkRes.authExpired);
+            }
+          });
+      }
+    }
     await get().refreshGitLabData();
   },
 
@@ -474,6 +664,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     const res = await api().fetchOrigin(repoId);
     set({ syncingAction: null });
     if (!res.ok) {
+      if (res.errorCode === 'AUTH_EXPIRED' && res.authExpired) {
+        get().reportSessionExpired(res.authExpired);
+        return;
+      }
       get().pushToast('error', res.error || 'Fetch failed');
       return;
     }
@@ -500,6 +694,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     const res = await api().pullOrigin(repoId);
     set({ syncingAction: null });
     if (!res.ok) {
+      if (res.errorCode === 'AUTH_EXPIRED' && res.authExpired) {
+        get().reportSessionExpired(res.authExpired);
+        return;
+      }
       get().pushToast('error', res.error || 'Pull failed');
       return;
     }
@@ -526,6 +724,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     const res = await api().pushOrigin(repoId, forceWithLease);
     set({ syncingAction: null });
     if (!res.ok) {
+      if (res.errorCode === 'AUTH_EXPIRED' && res.authExpired) {
+        get().reportSessionExpired(res.authExpired);
+        return;
+      }
       get().pushToast('error', res.error || 'Push failed');
       return;
     }
@@ -542,6 +744,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     const res = await api().publishBranch(repoId, status.branch);
     set({ syncingAction: null });
     if (!res.ok) {
+      if (res.errorCode === 'AUTH_EXPIRED' && res.authExpired) {
+        get().reportSessionExpired(res.authExpired);
+        return;
+      }
       get().pushToast('error', res.error || 'Publish branch failed');
       return;
     }
@@ -557,7 +763,22 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ selectedMrTarget: target, activeWorkspace: 'mergeRequests', openDropdown: null }),
   openProjectRegistry: (target) =>
     set({ selectedRegistryTarget: target, activeWorkspace: 'registry', openDropdown: null }),
-  setActiveModal: (modal) => set({ activeModal: modal, openDropdown: null }),
+  setActiveModal: (modal) =>
+    set({
+      activeModal: modal,
+      accountManagerFocusInstanceId: modal === 'accounts' ? get().accountManagerFocusInstanceId : null,
+      openDropdown: null,
+    }),
+  openAccountManagerForInstance: (instanceId) =>
+    set((s) => ({
+      accountManagerFocusInstanceId: instanceId,
+      sessionExpiredPrompt: null,
+      dismissedExpiredAccounts: s.sessionExpiredPrompt
+        ? { ...s.dismissedExpiredAccounts, [s.sessionExpiredPrompt.accountId]: true }
+        : s.dismissedExpiredAccounts,
+      activeModal: 'accounts',
+      openDropdown: null,
+    })),
   setOpenDropdown: (dropdown) =>
     set((s) => ({ openDropdown: s.openDropdown === dropdown ? null : dropdown })),
 }));

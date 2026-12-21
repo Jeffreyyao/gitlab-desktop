@@ -512,10 +512,26 @@ export interface GitLabPipelineSchedule {
   };
 }
 
+export interface SessionExpiredEvent {
+  accountId: string;
+  instanceId: string;
+  username?: string;
+  accountName?: string;
+  instanceName?: string;
+  host?: string;
+  authType?: 'pat' | 'oauth';
+  reason: string;
+  detail?: string;
+  detectedAt: string;
+  silent?: boolean;
+}
+
 export interface ActionResult<T = void> {
   ok: boolean;
   data?: T;
   error?: string;
+  errorCode?: 'AUTH_EXPIRED';
+  authExpired?: SessionExpiredEvent;
 }
 
 export interface GitLabDesktopAPI {
@@ -570,7 +586,11 @@ export interface GitLabDesktopAPI {
     instanceId: string;
     accountId: string | null;
   }) => Promise<ActionResult<AppConfig>>;
-  revalidateAccount: (accountId: string) => Promise<ActionResult<{ account: GitLabAccount; config: AppConfig }>>;
+  revalidateAccount: (
+    accountId: string,
+    options?: { silent?: boolean }
+  ) => Promise<ActionResult<{ account: GitLabAccount; config: AppConfig }>>;
+  onSessionExpired: (callback: (event: SessionExpiredEvent) => void) => () => void;
   refreshAvatars: () => Promise<
     ActionResult<{
       changed: boolean;

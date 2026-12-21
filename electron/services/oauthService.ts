@@ -5,6 +5,7 @@ import { shell } from 'electron';
 import type { GitLabInstance } from '../types';
 import type { AccountCredential, SecretStore } from '../store/secretStore';
 import type { ConfigStore } from '../store/configStore';
+import { AuthExpiredError, OAuthTokenError } from './authError';
 
 export const OAUTH_REDIRECT_PORT = 42891;
 export const OAUTH_REDIRECT_PATH = '/oauth/callback';
@@ -73,7 +74,7 @@ function postOAuthToken(
           } else {
             const detail =
               parsed.error_description || parsed.error || text.slice(0, 200) || `HTTP ${status}`;
-            reject(new Error(`OAuth token exchange failed (${status}): ${detail}`));
+            reject(new OAuthTokenError(status, detail, parsed.error));
           }
         });
       }
@@ -294,11 +295,15 @@ export async function refreshOAuthCredential(
   cred: AccountCredential
 ): Promise<AccountCredential> {
   if (!cred.refreshToken) {
-    throw new Error('OAuth session expired and no refresh token is available. Please sign in again.');
+    throw new AuthExpiredError(
+      'Your GitLab OAuth session has expired and no refresh token is available. Please sign in again.'
+    );
   }
   const clientId = cred.clientId || instance.oauthClientId;
   if (!clientId) {
-    throw new Error('OAuth Client ID missing on instance. Please re-authenticate.');
+    throw new AuthExpiredError(
+      'OAuth Client ID is missing on this GitLab instance. Please sign in again.'
+    );
   }
 
   const tokenRes = await postOAuthToken(instance, {
@@ -351,7 +356,23 @@ export async function resolveValidCredential(
       secretStore.setCredential(accountId, nextCred);
       return nextCred;
     })
-    .catch(() => cred) // Fall back to existing token if offline/temporary error
+    .catch((err) => {
+      // If the OAuth server explicitly rejected the refresh token (e.g. invalid_grant / revoked)
+      // and the access token is already expired (or has no known expiry), surface session expiry
+      // immediately instead of silently reusing a dead token.
+      const isAlreadyExpired = !cred.expiresAt || Date.now() >= cred.expiresAt;
+      if (isAlreadyExpired) {
+        if (err instanceof AuthExpiredError) throw err;
+        if (err instanceof OAuthTokenError && err.isGrantRejected) {
+          throw new AuthExpiredError(
+            'Your GitLab OAuth session has expired and could not be automatically refreshed. Please sign in again.',
+            { detail: err.detail, statusCode: err.status }
+          );
+        }
+      }
+      // Fall back to existing token on transient offline/network/5xx errors
+      return cred;
+    })
     .finally(() => {
       inflightRefreshMap.delete(accountId);
     });

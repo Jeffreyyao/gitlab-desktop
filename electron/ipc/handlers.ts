@@ -10,7 +10,14 @@ import * as gitlabApi from '../services/gitlabApi';
 import * as externalRegistryApi from '../services/externalRegistryApi';
 import * as oauthService from '../services/oauthService';
 import * as glabImport from '../services/glabImport';
-import type { ActionResult, AppSettings, GitLabAccount, GitLabInstance } from '../types';
+import { AuthExpiredError, detectAuthExpiredError } from '../services/authError';
+import type {
+  ActionResult,
+  AppSettings,
+  GitLabAccount,
+  GitLabInstance,
+  SessionExpiredEvent,
+} from '../types';
 
 function ok<T>(data: T): ActionResult<T> {
   return { ok: true, data };
@@ -21,19 +28,15 @@ function fail<T = never>(err: unknown): ActionResult<T> {
   return { ok: false, error: message };
 }
 
-async function resolveRepoAuth(
+function resolveRepoBinding(
   configStore: ConfigStore,
-  secretStore: SecretStore,
   repoId: string
-): Promise<{
+): {
   repoPath: string;
   instance?: GitLabInstance;
   account?: GitLabAccount;
-  token?: string;
-  authType: 'pat' | 'oauth';
   projectPath?: string;
-  auth?: gitService.GitAuthContext;
-}> {
+} {
   const repo = configStore.getRepository(repoId);
   if (!repo) throw new Error('Repository not found');
   if (!fs.existsSync(repo.path)) {
@@ -65,6 +68,29 @@ async function resolveRepoAuth(
     }
   }
 
+  return {
+    repoPath: repo.path,
+    instance,
+    account,
+    projectPath,
+  };
+}
+
+async function resolveRepoAuth(
+  configStore: ConfigStore,
+  secretStore: SecretStore,
+  repoId: string
+): Promise<{
+  repoPath: string;
+  instance?: GitLabInstance;
+  account?: GitLabAccount;
+  token?: string;
+  authType: 'pat' | 'oauth';
+  projectPath?: string;
+  auth?: gitService.GitAuthContext;
+}> {
+  const { repoPath, instance, account, projectPath } = resolveRepoBinding(configStore, repoId);
+
   const cred = account
     ? await oauthService.resolveValidCredential(configStore, secretStore, account.id)
     : null;
@@ -80,7 +106,7 @@ async function resolveRepoAuth(
       : undefined;
 
   return {
-    repoPath: repo.path,
+    repoPath,
     instance,
     account,
     token,
@@ -183,6 +209,86 @@ export function registerIpcHandlers(
   secretStore: SecretStore,
   getMainWindow: () => BrowserWindow | null
 ): void {
+  const notifySessionExpired = (params: {
+    accountId: string;
+    instanceId?: string;
+    reason: string;
+    detail?: string;
+    silent?: boolean;
+  }): SessionExpiredEvent => {
+    const account = configStore.getAccount(params.accountId);
+    const resolvedInstanceId = params.instanceId || account?.instanceId || '';
+    const instance = resolvedInstanceId ? configStore.getInstance(resolvedInstanceId) : undefined;
+    const payload: SessionExpiredEvent = {
+      accountId: params.accountId,
+      instanceId: resolvedInstanceId,
+      username: account?.username,
+      accountName: account?.name,
+      instanceName: instance?.name,
+      host: instance?.host,
+      authType: account?.authType,
+      reason: params.reason,
+      detail: params.detail,
+      detectedAt: new Date().toISOString(),
+      silent: params.silent,
+    };
+    const win = getMainWindow();
+    if (win && !win.isDestroyed()) {
+      win.webContents.send('auth:sessionExpired', payload);
+    }
+    return payload;
+  };
+
+  const failForAccount = <T = never>(
+    err: unknown,
+    ctx?: {
+      accountId?: string;
+      instanceId?: string;
+      isGitRemote?: boolean;
+      silent?: boolean;
+    }
+  ): ActionResult<T> => {
+    const detected = detectAuthExpiredError(err, { isGitRemote: ctx?.isGitRemote });
+    if (detected.expired && ctx?.accountId) {
+      const payload = notifySessionExpired({
+        accountId: ctx.accountId,
+        instanceId: ctx.instanceId,
+        reason: detected.reason,
+        detail: detected.detail,
+        silent: ctx.silent,
+      });
+      return {
+        ok: false,
+        error: detected.reason,
+        errorCode: 'AUTH_EXPIRED',
+        authExpired: payload,
+      };
+    }
+    return fail<T>(err);
+  };
+
+  const failForRepo = <T = never>(
+    err: unknown,
+    repoId: string,
+    options?: { isGitRemote?: boolean; silent?: boolean }
+  ): ActionResult<T> => {
+    let accountId: string | undefined;
+    let instanceId: string | undefined;
+    try {
+      const binding = resolveRepoBinding(configStore, repoId);
+      accountId = binding.account?.id;
+      instanceId = binding.instance?.id;
+    } catch {
+      // Ignore missing repo lookup errors
+    }
+    return failForAccount<T>(err, {
+      accountId,
+      instanceId,
+      isGitRemote: options?.isGitRemote,
+      silent: options?.silent,
+    });
+  };
+
   // --- Config & Settings ---
   ipcMain.handle('config:get', () => configStore.getConfig());
   ipcMain.handle('config:updateSettings', (_e, patch: Partial<AppSettings>) =>
@@ -445,6 +551,7 @@ export function registerIpcHandlers(
         secretStore.setToken(accountId, token);
         updatedMeta = {
           ...updatedMeta,
+          authType: 'pat',
           username: user.username,
           name: user.name || user.username,
           email: user.email || user.public_email || existing.email,
@@ -482,39 +589,50 @@ export function registerIpcHandlers(
     }
   });
 
-  ipcMain.handle('accounts:revalidate', async (_e, accountId: string) => {
-    try {
+  ipcMain.handle(
+    'accounts:revalidate',
+    async (_e, accountId: string, options?: { silent?: boolean }) => {
       const existing = configStore.getAccount(accountId);
-      if (!existing) throw new Error('Account not found');
-      const instance = configStore.getInstance(existing.instanceId);
-      if (!instance) throw new Error('GitLab instance not found');
-      const cred = await oauthService.resolveValidCredential(configStore, secretStore, accountId);
-      if (!cred) throw new Error('Stored credential could not be decrypted. Please sign in again.');
+      try {
+        if (!existing) throw new Error('Account not found');
+        const instance = configStore.getInstance(existing.instanceId);
+        if (!instance) throw new Error('GitLab instance not found');
+        const cred = await oauthService.resolveValidCredential(configStore, secretStore, accountId);
+        if (!cred) {
+          throw new AuthExpiredError(
+            'Stored credential could not be decrypted. Please sign in again.'
+          );
+        }
 
-      const { user, scopes, version } = await gitlabApi.fetchGitLabUser(
-        instance,
-        cred.accessToken,
-        cred.authType
-      );
-      if (version && version !== instance.version) {
-        configStore.updateInstance(instance.id, { version });
+        const { user, scopes, version } = await gitlabApi.fetchGitLabUser(
+          instance,
+          cred.accessToken,
+          cred.authType
+        );
+        if (version && version !== instance.version) {
+          configStore.updateInstance(instance.id, { version });
+        }
+        const account = configStore.updateAccountMeta(accountId, {
+          username: user.username,
+          name: user.name || user.username,
+          email: user.email || user.public_email || existing.email,
+          avatarUrl:
+            user.avatar_url ||
+            (existing.avatarUrl?.startsWith('data:image/') ? existing.avatarUrl : ''),
+          authType: cred.authType,
+          scopes: scopes.length > 0 ? scopes : existing.scopes,
+          tokenLastValidatedAt: new Date().toISOString(),
+        });
+        return ok({ account, config: configStore.getConfig() });
+      } catch (err) {
+        return failForAccount(err, {
+          accountId,
+          instanceId: existing?.instanceId,
+          silent: options?.silent,
+        });
       }
-      const account = configStore.updateAccountMeta(accountId, {
-        username: user.username,
-        name: user.name || user.username,
-        email: user.email || user.public_email || existing.email,
-        avatarUrl:
-          user.avatar_url ||
-          (existing.avatarUrl?.startsWith('data:image/') ? existing.avatarUrl : ''),
-        authType: cred.authType,
-        scopes: scopes.length > 0 ? scopes : existing.scopes,
-        tokenLastValidatedAt: new Date().toISOString(),
-      });
-      return ok({ account, config: configStore.getConfig() });
-    } catch (err) {
-      return fail(err);
     }
-  });
+  );
 
   ipcMain.handle('accounts:refreshAvatars', async () => {
     try {
@@ -535,7 +653,27 @@ export function registerIpcHandlers(
         if (acc.avatarUrl && acc.avatarUrl.startsWith('data:image/')) continue;
         const instance = configStore.getInstance(acc.instanceId);
         if (!instance) continue;
-        const cred = await oauthService.resolveValidCredential(configStore, secretStore, acc.id);
+        let cred: Awaited<ReturnType<typeof oauthService.resolveValidCredential>> = null;
+        try {
+          cred = await oauthService.resolveValidCredential(configStore, secretStore, acc.id);
+        } catch (err) {
+          const detected = detectAuthExpiredError(err);
+          if (detected.expired && acc.id === cfg.activeAccountId) {
+            notifySessionExpired({
+              accountId: acc.id,
+              instanceId: acc.instanceId,
+              reason: detected.reason,
+              detail: detected.detail,
+              silent: true,
+            });
+          }
+          debug.push({
+            username: acc.username,
+            rawAvatarUrl: acc.avatarUrl || '',
+            error: err instanceof Error ? err.message : String(err),
+          });
+          continue;
+        }
         if (!cred) {
           debug.push({
             username: acc.username,
@@ -555,6 +693,16 @@ export function registerIpcHandlers(
             );
             rawUrl = rawUser.avatar_url || '';
           } catch (err) {
+            const detected = detectAuthExpiredError(err);
+            if (detected.expired && acc.id === cfg.activeAccountId) {
+              notifySessionExpired({
+                accountId: acc.id,
+                instanceId: acc.instanceId,
+                reason: detected.reason,
+                detail: detected.detail,
+                silent: true,
+              });
+            }
             debug.push({
               username: acc.username,
               rawAvatarUrl: '',
@@ -595,13 +743,17 @@ export function registerIpcHandlers(
   });
 
   ipcMain.handle('accounts:syncAvatarWeb', async (_e, accountId: string) => {
+    const account = configStore.getAccount(accountId);
     try {
-      const account = configStore.getAccount(accountId);
       if (!account) throw new Error('Account not found');
       const instance = configStore.getInstance(account.instanceId);
       if (!instance) throw new Error('GitLab instance not found');
       const cred = await oauthService.resolveValidCredential(configStore, secretStore, account.id);
-      if (!cred) throw new Error('Account credentials not found');
+      if (!cred) {
+        throw new AuthExpiredError(
+          'Stored login credentials are missing or could not be decrypted. Please sign in again.'
+        );
+      }
 
       const rawUser = await gitlabApi.fetchGitLabUserRaw(instance, cred.accessToken, cred.authType);
       const avatarUrl = gitlabApi.resolveAvatarUrl(rawUser.avatar_url, instance.baseUrl);
@@ -788,7 +940,10 @@ export function registerIpcHandlers(
       const updated = configStore.updateAccountMeta(account.id, { avatarUrl: dataUrl });
       return ok({ account: updated, config: configStore.getConfig() });
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, {
+        accountId,
+        instanceId: account?.instanceId,
+      });
     }
   });
 
@@ -887,7 +1042,11 @@ export function registerIpcHandlers(
 
       if (input.publishToGitLab && instance && account) {
         const cred = await oauthService.resolveValidCredential(configStore, secretStore, account.id);
-        if (!cred) throw new Error('Account credentials missing; cannot publish to GitLab.');
+        if (!cred) {
+          throw new AuthExpiredError(
+            'Account credentials missing; please sign in again to publish to GitLab.'
+          );
+        }
         const project = await gitlabApi.createGitLabProject(
           instance,
           cred.accessToken,
@@ -925,7 +1084,11 @@ export function registerIpcHandlers(
 
       return ok({ repo, config: configStore.getConfig() });
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, {
+        accountId: input.publishToGitLab ? input.accountId : undefined,
+        instanceId: input.publishToGitLab ? input.instanceId : undefined,
+        isGitRemote: Boolean(input.publishToGitLab),
+      });
     }
   });
 
@@ -965,7 +1128,11 @@ export function registerIpcHandlers(
 
       return ok({ repo, config: configStore.getConfig() });
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, {
+        accountId: input.accountId,
+        instanceId: input.instanceId,
+        isGitRemote: true,
+      });
     }
   });
 
@@ -1019,7 +1186,7 @@ export function registerIpcHandlers(
   // --- Git Working Tree & Commits ---
   ipcMain.handle('git:status', async (_e, repoId: string) => {
     try {
-      const { repoPath } = await resolveRepoAuth(configStore, secretStore, repoId);
+      const { repoPath } = resolveRepoBinding(configStore, repoId);
       const status = await gitService.getRepoStatus(repoPath);
       return ok(status);
     } catch (err) {
@@ -1029,7 +1196,7 @@ export function registerIpcHandlers(
 
   ipcMain.handle('git:diff', async (_e, repoId: string, filePath: string, staged?: boolean) => {
     try {
-      const { repoPath } = await resolveRepoAuth(configStore, secretStore, repoId);
+      const { repoPath } = resolveRepoBinding(configStore, repoId);
       return ok(await gitService.getFileDiff(repoPath, filePath, staged));
     } catch (err) {
       return fail(err);
@@ -1038,7 +1205,7 @@ export function registerIpcHandlers(
 
   ipcMain.handle('git:stage', async (_e, repoId: string, paths: string[]) => {
     try {
-      const { repoPath } = await resolveRepoAuth(configStore, secretStore, repoId);
+      const { repoPath } = resolveRepoBinding(configStore, repoId);
       await gitService.stageFiles(repoPath, paths);
       return ok(undefined);
     } catch (err) {
@@ -1048,7 +1215,7 @@ export function registerIpcHandlers(
 
   ipcMain.handle('git:unstage', async (_e, repoId: string, paths: string[]) => {
     try {
-      const { repoPath } = await resolveRepoAuth(configStore, secretStore, repoId);
+      const { repoPath } = resolveRepoBinding(configStore, repoId);
       await gitService.unstageFiles(repoPath, paths);
       return ok(undefined);
     } catch (err) {
@@ -1058,7 +1225,7 @@ export function registerIpcHandlers(
 
   ipcMain.handle('git:stagePatch', async (_e, repoId: string, patch: string) => {
     try {
-      const { repoPath } = await resolveRepoAuth(configStore, secretStore, repoId);
+      const { repoPath } = resolveRepoBinding(configStore, repoId);
       await gitService.stagePatch(repoPath, patch);
       return ok(undefined);
     } catch (err) {
@@ -1068,7 +1235,7 @@ export function registerIpcHandlers(
 
   ipcMain.handle('git:unstagePatch', async (_e, repoId: string, patch: string) => {
     try {
-      const { repoPath } = await resolveRepoAuth(configStore, secretStore, repoId);
+      const { repoPath } = resolveRepoBinding(configStore, repoId);
       await gitService.unstagePatch(repoPath, patch);
       return ok(undefined);
     } catch (err) {
@@ -1078,7 +1245,7 @@ export function registerIpcHandlers(
 
   ipcMain.handle('git:discardFiles', async (_e, repoId: string, paths: string[]) => {
     try {
-      const { repoPath } = await resolveRepoAuth(configStore, secretStore, repoId);
+      const { repoPath } = resolveRepoBinding(configStore, repoId);
       await gitService.discardFiles(repoPath, paths);
       return ok(undefined);
     } catch (err) {
@@ -1088,7 +1255,7 @@ export function registerIpcHandlers(
 
   ipcMain.handle('git:discardPatch', async (_e, repoId: string, patch: string) => {
     try {
-      const { repoPath } = await resolveRepoAuth(configStore, secretStore, repoId);
+      const { repoPath } = resolveRepoBinding(configStore, repoId);
       await gitService.discardPatch(repoPath, patch);
       return ok(undefined);
     } catch (err) {
@@ -1098,7 +1265,7 @@ export function registerIpcHandlers(
 
   ipcMain.handle('git:addToGitignore', async (_e, repoId: string, pattern: string) => {
     try {
-      const { repoPath } = await resolveRepoAuth(configStore, secretStore, repoId);
+      const { repoPath } = resolveRepoBinding(configStore, repoId);
       await gitService.addToGitignore(repoPath, pattern);
       return ok(undefined);
     } catch (err) {
@@ -1108,7 +1275,7 @@ export function registerIpcHandlers(
 
   ipcMain.handle('git:commit', async (_e, input) => {
     try {
-      const { repoPath } = await resolveRepoAuth(configStore, secretStore, input.repoId);
+      const { repoPath } = resolveRepoBinding(configStore, input.repoId);
       const res = await gitService.commitChanges({
         repoPath,
         summary: input.summary,
@@ -1124,7 +1291,7 @@ export function registerIpcHandlers(
 
   ipcMain.handle('git:undoLastCommit', async (_e, repoId: string) => {
     try {
-      const { repoPath } = await resolveRepoAuth(configStore, secretStore, repoId);
+      const { repoPath } = resolveRepoBinding(configStore, repoId);
       await gitService.undoLastCommit(repoPath);
       return ok(undefined);
     } catch (err) {
@@ -1134,7 +1301,7 @@ export function registerIpcHandlers(
 
   ipcMain.handle('git:setIdentity', async (_e, input: { repoId: string; name: string; email: string }) => {
     try {
-      const { repoPath } = await resolveRepoAuth(configStore, secretStore, input.repoId);
+      const { repoPath } = resolveRepoBinding(configStore, input.repoId);
       await gitService.setRepoGitIdentity(repoPath, input.name, input.email);
       return ok(undefined);
     } catch (err) {
@@ -1145,7 +1312,7 @@ export function registerIpcHandlers(
   // --- Branches, History, Stashes ---
   ipcMain.handle('git:branches', async (_e, repoId: string) => {
     try {
-      const { repoPath } = await resolveRepoAuth(configStore, secretStore, repoId);
+      const { repoPath } = resolveRepoBinding(configStore, repoId);
       return ok(await gitService.getBranches(repoPath));
     } catch (err) {
       return fail(err);
@@ -1154,7 +1321,7 @@ export function registerIpcHandlers(
 
   ipcMain.handle('git:checkoutBranch', async (_e, repoId: string, branchName: string, isRemote?: boolean) => {
     try {
-      const { repoPath } = await resolveRepoAuth(configStore, secretStore, repoId);
+      const { repoPath } = resolveRepoBinding(configStore, repoId);
       await gitService.checkoutBranch(repoPath, branchName, isRemote);
       return ok(undefined);
     } catch (err) {
@@ -1164,7 +1331,7 @@ export function registerIpcHandlers(
 
   ipcMain.handle('git:createBranch', async (_e, repoId: string, branchName: string, baseBranch?: string) => {
     try {
-      const { repoPath } = await resolveRepoAuth(configStore, secretStore, repoId);
+      const { repoPath } = resolveRepoBinding(configStore, repoId);
       await gitService.createBranch(repoPath, branchName, baseBranch);
       return ok(undefined);
     } catch (err) {
@@ -1174,7 +1341,7 @@ export function registerIpcHandlers(
 
   ipcMain.handle('git:deleteBranch', async (_e, repoId: string, branchName: string, force?: boolean) => {
     try {
-      const { repoPath } = await resolveRepoAuth(configStore, secretStore, repoId);
+      const { repoPath } = resolveRepoBinding(configStore, repoId);
       await gitService.deleteBranch(repoPath, branchName, force);
       return ok(undefined);
     } catch (err) {
@@ -1184,7 +1351,7 @@ export function registerIpcHandlers(
 
   ipcMain.handle('git:mergeBranch', async (_e, repoId: string, sourceBranch: string) => {
     try {
-      const { repoPath } = await resolveRepoAuth(configStore, secretStore, repoId);
+      const { repoPath } = resolveRepoBinding(configStore, repoId);
       await gitService.mergeBranch(repoPath, sourceBranch);
       return ok(undefined);
     } catch (err) {
@@ -1194,7 +1361,7 @@ export function registerIpcHandlers(
 
   ipcMain.handle('git:log', async (_e, repoId: string, limit?: number) => {
     try {
-      const { repoPath } = await resolveRepoAuth(configStore, secretStore, repoId);
+      const { repoPath } = resolveRepoBinding(configStore, repoId);
       return ok(await gitService.getCommitLog(repoPath, limit));
     } catch (err) {
       return fail(err);
@@ -1203,7 +1370,7 @@ export function registerIpcHandlers(
 
   ipcMain.handle('git:commitDetail', async (_e, repoId: string, sha: string) => {
     try {
-      const { repoPath } = await resolveRepoAuth(configStore, secretStore, repoId);
+      const { repoPath } = resolveRepoBinding(configStore, repoId);
       return ok(await gitService.getCommitDetail(repoPath, sha));
     } catch (err) {
       return fail(err);
@@ -1212,7 +1379,7 @@ export function registerIpcHandlers(
 
   ipcMain.handle('git:commitFileDiff', async (_e, repoId: string, sha: string, filePath: string) => {
     try {
-      const { repoPath } = await resolveRepoAuth(configStore, secretStore, repoId);
+      const { repoPath } = resolveRepoBinding(configStore, repoId);
       return ok(await gitService.getCommitFileDiff(repoPath, sha, filePath));
     } catch (err) {
       return fail(err);
@@ -1221,7 +1388,7 @@ export function registerIpcHandlers(
 
   ipcMain.handle('git:revertCommit', async (_e, repoId: string, sha: string) => {
     try {
-      const { repoPath } = await resolveRepoAuth(configStore, secretStore, repoId);
+      const { repoPath } = resolveRepoBinding(configStore, repoId);
       await gitService.revertCommit(repoPath, sha);
       return ok(undefined);
     } catch (err) {
@@ -1231,7 +1398,7 @@ export function registerIpcHandlers(
 
   ipcMain.handle('git:cherryPick', async (_e, repoId: string, sha: string) => {
     try {
-      const { repoPath } = await resolveRepoAuth(configStore, secretStore, repoId);
+      const { repoPath } = resolveRepoBinding(configStore, repoId);
       await gitService.cherryPickCommit(repoPath, sha);
       return ok(undefined);
     } catch (err) {
@@ -1241,7 +1408,7 @@ export function registerIpcHandlers(
 
   ipcMain.handle('git:stashes', async (_e, repoId: string) => {
     try {
-      const { repoPath } = await resolveRepoAuth(configStore, secretStore, repoId);
+      const { repoPath } = resolveRepoBinding(configStore, repoId);
       return ok(await gitService.getStashes(repoPath));
     } catch (err) {
       return fail(err);
@@ -1250,7 +1417,7 @@ export function registerIpcHandlers(
 
   ipcMain.handle('git:stashChanges', async (_e, repoId: string, message?: string) => {
     try {
-      const { repoPath } = await resolveRepoAuth(configStore, secretStore, repoId);
+      const { repoPath } = resolveRepoBinding(configStore, repoId);
       await gitService.stashChanges(repoPath, message);
       return ok(undefined);
     } catch (err) {
@@ -1260,7 +1427,7 @@ export function registerIpcHandlers(
 
   ipcMain.handle('git:applyStash', async (_e, repoId: string, index: number, pop?: boolean) => {
     try {
-      const { repoPath } = await resolveRepoAuth(configStore, secretStore, repoId);
+      const { repoPath } = resolveRepoBinding(configStore, repoId);
       await gitService.applyStash(repoPath, index, pop);
       return ok(undefined);
     } catch (err) {
@@ -1270,7 +1437,7 @@ export function registerIpcHandlers(
 
   ipcMain.handle('git:dropStash', async (_e, repoId: string, index: number) => {
     try {
-      const { repoPath } = await resolveRepoAuth(configStore, secretStore, repoId);
+      const { repoPath } = resolveRepoBinding(configStore, repoId);
       await gitService.dropStash(repoPath, index);
       return ok(undefined);
     } catch (err) {
@@ -1286,7 +1453,7 @@ export function registerIpcHandlers(
       configStore.setRepositoryLastFetched(repoId, new Date().toISOString());
       return ok(undefined);
     } catch (err) {
-      return fail(err);
+      return failForRepo(err, repoId, { isGitRemote: true });
     }
   });
 
@@ -1297,7 +1464,7 @@ export function registerIpcHandlers(
       configStore.setRepositoryLastFetched(repoId, new Date().toISOString());
       return ok(undefined);
     } catch (err) {
-      return fail(err);
+      return failForRepo(err, repoId, { isGitRemote: true });
     }
   });
 
@@ -1307,7 +1474,7 @@ export function registerIpcHandlers(
       await gitService.pushOrigin(repoPath, auth, forceWithLease);
       return ok(undefined);
     } catch (err) {
-      return fail(err);
+      return failForRepo(err, repoId, { isGitRemote: true });
     }
   });
 
@@ -1317,7 +1484,7 @@ export function registerIpcHandlers(
       await gitService.publishBranch(repoPath, branchName, auth);
       return ok(undefined);
     } catch (err) {
-      return fail(err);
+      return failForRepo(err, repoId, { isGitRemote: true });
     }
   });
 
@@ -1326,7 +1493,11 @@ export function registerIpcHandlers(
     const instance = configStore.getInstance(instanceId);
     if (!instance) throw new Error('GitLab instance not found');
     const cred = await oauthService.resolveValidCredential(configStore, secretStore, accountId);
-    if (!cred) throw new Error('Account credentials not found');
+    if (!cred) {
+      throw new AuthExpiredError(
+        'Stored login credentials are missing or could not be decrypted. Please sign in again.'
+      );
+    }
     return { instance, token: cred.accessToken, authType: cred.authType };
   };
 
@@ -1358,18 +1529,26 @@ export function registerIpcHandlers(
         );
         return ok(projects);
       } catch (err) {
-        return fail(err);
+        return failForAccount(err, {
+          accountId: input.accountId,
+          instanceId: input.instanceId,
+        });
       }
     }
   );
 
   ipcMain.handle('gitlab:mergeRequests', async (_e, repoId: string, state?: 'opened' | 'merged' | 'closed' | 'all') => {
     try {
-      const { instance, token, authType, projectPath } = await resolveRepoAuth(
+      const { instance, account, token, authType, projectPath } = await resolveRepoAuth(
         configStore,
         secretStore,
         repoId
       );
+      if (instance && account && projectPath && !token) {
+        throw new AuthExpiredError(
+          'Stored login credentials are missing or could not be decrypted. Please sign in again.'
+        );
+      }
       if (!instance || !token || !projectPath) {
         return ok([]);
       }
@@ -1382,17 +1561,22 @@ export function registerIpcHandlers(
       );
       return ok(mrs);
     } catch (err) {
-      return fail(err);
+      return failForRepo(err, repoId, { silent: true });
     }
   });
 
   ipcMain.handle('gitlab:createMR', async (_e, input) => {
     try {
-      const { instance, token, authType, projectPath } = await resolveRepoAuth(
+      const { instance, account, token, authType, projectPath } = await resolveRepoAuth(
         configStore,
         secretStore,
         input.repoId
       );
+      if (instance && account && projectPath && !token) {
+        throw new AuthExpiredError(
+          'Stored login credentials are missing or could not be decrypted. Please sign in again.'
+        );
+      }
       if (!instance || !token || !projectPath) {
         throw new Error('This repository is not linked to a signed-in GitLab account and project.');
       }
@@ -1405,17 +1589,22 @@ export function registerIpcHandlers(
       );
       return ok(mr);
     } catch (err) {
-      return fail(err);
+      return failForRepo(err, input.repoId);
     }
   });
 
   ipcMain.handle('gitlab:latestPipeline', async (_e, repoId: string, branch?: string) => {
     try {
-      const { instance, token, authType, projectPath } = await resolveRepoAuth(
+      const { instance, account, token, authType, projectPath } = await resolveRepoAuth(
         configStore,
         secretStore,
         repoId
       );
+      if (instance && account && projectPath && !token) {
+        throw new AuthExpiredError(
+          'Stored login credentials are missing or could not be decrypted. Please sign in again.'
+        );
+      }
       if (!instance || !token || !projectPath) {
         return ok({ pipeline: null, jobs: [] });
       }
@@ -1428,7 +1617,7 @@ export function registerIpcHandlers(
       );
       return ok(data);
     } catch (err) {
-      return fail(err);
+      return failForRepo(err, repoId, { silent: true });
     }
   });
 
@@ -1448,7 +1637,7 @@ export function registerIpcHandlers(
         )
       );
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -1462,7 +1651,7 @@ export function registerIpcHandlers(
         await gitlabApi.listGroupSubgroups(instance, token, input.groupId, input.search, authType)
       );
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -1487,7 +1676,7 @@ export function registerIpcHandlers(
         )
       );
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -1499,7 +1688,7 @@ export function registerIpcHandlers(
       );
       return ok(await gitlabApi.createGitLabGroup(instance, token, input, authType));
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -1513,7 +1702,7 @@ export function registerIpcHandlers(
         await gitlabApi.updateGitLabGroup(instance, token, input.groupId, input, authType)
       );
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -1526,7 +1715,7 @@ export function registerIpcHandlers(
       await gitlabApi.deleteGitLabGroup(instance, token, input.groupId, authType);
       return ok(undefined);
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -1538,7 +1727,7 @@ export function registerIpcHandlers(
       );
       return ok(await gitlabApi.createGitLabProject(instance, token, input, authType));
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -1552,7 +1741,7 @@ export function registerIpcHandlers(
         await gitlabApi.updateGitLabProject(instance, token, input.projectId, input, authType)
       );
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -1572,7 +1761,7 @@ export function registerIpcHandlers(
         )
       );
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -1592,7 +1781,7 @@ export function registerIpcHandlers(
         )
       );
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -1605,7 +1794,7 @@ export function registerIpcHandlers(
       await gitlabApi.deleteGitLabProject(instance, token, input.projectId, authType);
       return ok(undefined);
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -1617,7 +1806,7 @@ export function registerIpcHandlers(
       );
       return ok(await gitlabApi.listGroupMembers(instance, token, input.groupId, authType));
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -1638,7 +1827,7 @@ export function registerIpcHandlers(
         )
       );
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, { accountId: input?.accountId, instanceId: input?.instanceId, silent: true });
     }
   });
 
@@ -1658,7 +1847,7 @@ export function registerIpcHandlers(
         )
       );
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, { accountId: input?.accountId, instanceId: input?.instanceId, silent: true });
     }
   });
 
@@ -1678,7 +1867,7 @@ export function registerIpcHandlers(
         )
       );
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -1698,7 +1887,7 @@ export function registerIpcHandlers(
         )
       );
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -1718,7 +1907,7 @@ export function registerIpcHandlers(
         )
       );
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -1737,7 +1926,7 @@ export function registerIpcHandlers(
       );
       return ok(undefined);
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -1757,7 +1946,7 @@ export function registerIpcHandlers(
         )
       );
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -1777,7 +1966,7 @@ export function registerIpcHandlers(
         )
       );
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -1798,7 +1987,7 @@ export function registerIpcHandlers(
         )
       );
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, { accountId: input?.accountId, instanceId: input?.instanceId, silent: true });
     }
   });
 
@@ -1818,7 +2007,7 @@ export function registerIpcHandlers(
         )
       );
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -1838,7 +2027,7 @@ export function registerIpcHandlers(
         )
       );
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -1859,7 +2048,7 @@ export function registerIpcHandlers(
         )
       );
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -1879,7 +2068,7 @@ export function registerIpcHandlers(
         )
       );
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -1893,7 +2082,7 @@ export function registerIpcHandlers(
         await gitlabApi.listGitLabCiVariables(instance, token, input.projectIdOrPath, authType)
       );
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -1914,7 +2103,7 @@ export function registerIpcHandlers(
         )
       );
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -1934,7 +2123,7 @@ export function registerIpcHandlers(
       );
       return ok(undefined);
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -1953,7 +2142,7 @@ export function registerIpcHandlers(
         )
       );
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -1974,7 +2163,7 @@ export function registerIpcHandlers(
         )
       );
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -1994,7 +2183,7 @@ export function registerIpcHandlers(
       );
       return ok(undefined);
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -2013,7 +2202,7 @@ export function registerIpcHandlers(
         )
       );
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -2033,7 +2222,7 @@ export function registerIpcHandlers(
         )
       );
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -2052,7 +2241,7 @@ export function registerIpcHandlers(
       );
       return ok(undefined);
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -2071,7 +2260,7 @@ export function registerIpcHandlers(
       );
       return ok(undefined);
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -2099,7 +2288,7 @@ export function registerIpcHandlers(
         )
       );
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -2127,7 +2316,7 @@ export function registerIpcHandlers(
       ]);
       return ok({ mr, approvals });
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -2147,7 +2336,7 @@ export function registerIpcHandlers(
         )
       );
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -2167,7 +2356,7 @@ export function registerIpcHandlers(
         )
       );
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -2187,7 +2376,7 @@ export function registerIpcHandlers(
         )
       );
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -2207,7 +2396,7 @@ export function registerIpcHandlers(
         )
       );
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -2228,7 +2417,7 @@ export function registerIpcHandlers(
         )
       );
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -2255,7 +2444,7 @@ export function registerIpcHandlers(
         )
       );
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -2281,7 +2470,7 @@ export function registerIpcHandlers(
         )
       );
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -2302,7 +2491,7 @@ export function registerIpcHandlers(
         )
       );
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -2324,7 +2513,7 @@ export function registerIpcHandlers(
         )
       );
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -2346,7 +2535,7 @@ export function registerIpcHandlers(
         )
       );
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -2366,7 +2555,7 @@ export function registerIpcHandlers(
         )
       );
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -2386,7 +2575,7 @@ export function registerIpcHandlers(
         )
       );
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -2407,7 +2596,7 @@ export function registerIpcHandlers(
         )
       );
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -2427,7 +2616,7 @@ export function registerIpcHandlers(
       );
       return ok(undefined);
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -2446,7 +2635,7 @@ export function registerIpcHandlers(
       );
       return ok(undefined);
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -2470,7 +2659,7 @@ export function registerIpcHandlers(
         )
       );
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -2490,7 +2679,7 @@ export function registerIpcHandlers(
         )
       );
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -2509,7 +2698,7 @@ export function registerIpcHandlers(
       );
       return ok(undefined);
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 
@@ -2529,7 +2718,7 @@ export function registerIpcHandlers(
       );
       return ok(undefined);
     } catch (err) {
-      return fail(err);
+      return failForAccount(err, input);
     }
   });
 

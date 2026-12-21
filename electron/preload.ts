@@ -24,7 +24,17 @@ const api = {
     ipcRenderer.invoke('accounts:update', accountId, patch),
   removeAccount: (accountId: string) => ipcRenderer.invoke('accounts:remove', accountId),
   switchActiveAccount: (input: unknown) => ipcRenderer.invoke('accounts:switch', input),
-  revalidateAccount: (accountId: string) => ipcRenderer.invoke('accounts:revalidate', accountId),
+  revalidateAccount: (accountId: string, options?: { silent?: boolean }) =>
+    ipcRenderer.invoke('accounts:revalidate', accountId, options),
+  onSessionExpired: (callback: (event: unknown) => void) => {
+    const listener = (_ipcEvent: Electron.IpcRendererEvent, payload: unknown) => {
+      callback(payload);
+    };
+    ipcRenderer.on('auth:sessionExpired', listener);
+    return () => {
+      ipcRenderer.removeListener('auth:sessionExpired', listener);
+    };
+  },
   refreshAvatars: () => ipcRenderer.invoke('accounts:refreshAvatars'),
   syncAvatarWeb: (accountId: string) => ipcRenderer.invoke('accounts:syncAvatarWeb', accountId),
   pickAvatarFile: (accountId: string) => ipcRenderer.invoke('accounts:pickAvatarFile', accountId),

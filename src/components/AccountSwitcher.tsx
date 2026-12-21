@@ -1,8 +1,10 @@
 import React from 'react';
 import {
+  AlertTriangle,
   Check,
   Globe,
   Link2,
+  LogIn,
   Plus,
   Settings2,
   ShieldAlert,
@@ -14,7 +16,9 @@ import { UserAvatar } from './UserAvatar';
 export const AccountSwitcher: React.FC = () => {
   const {
     config,
+    expiredAccounts,
     switchActiveAccount,
+    openSessionExpiredPrompt,
     setActiveModal,
     setConfig,
     pushToast,
@@ -149,6 +153,7 @@ export const AccountSwitcher: React.FC = () => {
                   {instAccounts.map((acc) => {
                     const isActive = config.activeAccountId === acc.id;
                     const isBoundToCurrentRepo = activeRepo?.accountId === acc.id;
+                    const isExpired = Boolean(expiredAccounts[acc.id]);
 
                     return (
                       <div
@@ -166,10 +171,17 @@ export const AccountSwitcher: React.FC = () => {
                             color={inst.color}
                             sizeClass="h-7 w-7"
                             textClass="text-[11px]"
+                            ringClass={isExpired ? 'ring-2 ring-amber-500' : undefined}
                           />
                           <div className="min-w-0">
                             <div className="flex items-center gap-1.5 text-[12px] font-semibold">
                               <span className="truncate">{acc.name}</span>
+                              {isExpired && (
+                                <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-[1px] text-[10px] font-semibold text-amber-600 dark:text-amber-400">
+                                  <AlertTriangle className="h-2.5 w-2.5" />
+                                  Expired
+                                </span>
+                              )}
                               {acc.label && (
                                 <span
                                   className="rounded px-1.5 py-[1px] text-[10px] font-medium"
@@ -192,7 +204,20 @@ export const AccountSwitcher: React.FC = () => {
                         </div>
 
                         <div className="flex shrink-0 items-center gap-1.5">
-                          {activeRepo && !isBoundToCurrentRepo && (
+                          {isExpired && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openSessionExpiredPrompt(acc.id);
+                              }}
+                              className="inline-flex items-center gap-1 rounded bg-[#fc6d26] px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-[#e24329]"
+                            >
+                              <LogIn className="h-2.5 w-2.5" />
+                              <span>Sign in</span>
+                            </button>
+                          )}
+                          {activeRepo && !isBoundToCurrentRepo && !isExpired && (
                             <button
                               type="button"
                               onClick={(e) => void handleBindRepo(e, inst.id, acc.id)}

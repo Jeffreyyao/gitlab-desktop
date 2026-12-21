@@ -1,5 +1,6 @@
 import http from 'http';
 import https from 'https';
+import { GitLabApiError } from './authError';
 import type {
   GitLabBranch,
   GitLabCiVariable,
@@ -99,14 +100,20 @@ function gitlabRequest<T>(opts: RequestOptions): Promise<HttpResponse<T>> {
           if (status >= 200 && status < 300) {
             resolve({ status, data: parsed as T, headers: res.headers });
           } else {
-            const errObj = parsed as { message?: string | string[]; error?: string } | null;
+            const errObj = parsed as {
+              message?: string | string[];
+              error?: string;
+              error_description?: string;
+            } | null;
             const detail =
               typeof errObj?.message === 'string'
                 ? errObj.message
                 : Array.isArray(errObj?.message)
                   ? errObj.message.join(', ')
-                  : errObj?.error || `HTTP ${status}`;
-            reject(new Error(`GitLab API error (${status}): ${detail}`));
+                  : errObj?.error_description && errObj?.error
+                    ? `${errObj.error}: ${errObj.error_description}`
+                    : errObj?.error_description || errObj?.error || `HTTP ${status}`;
+            reject(new GitLabApiError(status, detail, status === 401 && Boolean(opts.token)));
           }
         });
       }
@@ -232,11 +239,8 @@ function gitlabRequestTextRange(
             );
           } else {
             const text = buf.toString('utf8');
-            reject(
-              new Error(
-                `GitLab API error (${status}): ${text.slice(0, 200) || `HTTP ${status}`}`
-              )
-            );
+            const detail = text.slice(0, 200) || `HTTP ${status}`;
+            reject(new GitLabApiError(status, detail, status === 401 && Boolean(opts.token)));
           }
         });
       }

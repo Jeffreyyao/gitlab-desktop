@@ -1,5 +1,6 @@
 import React, { useEffect, useRef } from 'react';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   ChevronDown,
@@ -26,6 +27,7 @@ export const TitleBar: React.FC = () => {
     syncingAction,
     lastFetchedAt,
     openDropdown,
+    expiredAccounts,
     setOpenDropdown,
     setActiveModal,
     fetchOrigin,
@@ -66,6 +68,7 @@ export const TitleBar: React.FC = () => {
 
   const activeInstance = config?.instances.find((i) => i.id === config.activeInstanceId) ?? null;
   const activeAccount = config?.accounts.find((a) => a.id === config.activeAccountId) ?? null;
+  const isActiveAccountExpired = Boolean(activeAccount && expiredAccounts[activeAccount.id]);
 
   const handlePrimarySync = () => {
     if (!status || !activeRepo) return;
@@ -303,11 +306,24 @@ export const TitleBar: React.FC = () => {
             onClick={() => setOpenDropdown('account')}
             className="inline-flex h-[42px] items-center gap-2.5 rounded-md border px-3 text-left transition-colors"
             style={{
-              borderColor: openDropdown === 'account' ? '#fc6d26' : 'var(--toolbar-border)',
+              borderColor:
+                openDropdown === 'account'
+                  ? '#fc6d26'
+                  : isActiveAccountExpired
+                    ? 'rgba(245, 158, 11, 0.7)'
+                    : 'var(--toolbar-border)',
               backgroundColor:
-                openDropdown === 'account' ? 'var(--toolbar-hover)' : 'rgba(255,255,255,0.04)',
+                openDropdown === 'account'
+                  ? 'var(--toolbar-hover)'
+                  : isActiveAccountExpired
+                    ? 'rgba(245, 158, 11, 0.1)'
+                    : 'rgba(255,255,255,0.04)',
             }}
-            title="Switch GitLab deployment domain or user account"
+            title={
+              isActiveAccountExpired
+                ? 'Session expired — click to sign in again or switch account'
+                : 'Switch GitLab deployment domain or user account'
+            }
           >
             {activeAccount ? (
               <>
@@ -317,15 +333,22 @@ export const TitleBar: React.FC = () => {
                   color={activeInstance?.color ?? '#fc6d26'}
                   sizeClass="h-7 w-7"
                   textClass="text-[10.5px]"
-                  ringClass="ring-1 ring-white/20"
+                  ringClass={isActiveAccountExpired ? 'ring-2 ring-amber-400' : 'ring-1 ring-white/20'}
                 />
                 <div className="hidden min-w-0 flex-col justify-center gap-0.5 sm:flex">
                   <div className="flex items-center gap-1.5 text-[12px] font-semibold leading-tight">
                     <span className="max-w-[120px] truncate">@{activeAccount.username}</span>
-                    {activeAccount.label && (
-                      <span className="rounded bg-white/10 px-1 py-[0.5px] text-[9.5px] font-normal">
-                        {activeAccount.label}
+                    {isActiveAccountExpired ? (
+                      <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/20 px-1 py-[0.5px] text-[9.5px] font-semibold text-amber-300">
+                        <AlertTriangle className="h-2.5 w-2.5" />
+                        Expired
                       </span>
+                    ) : (
+                      activeAccount.label && (
+                        <span className="rounded bg-white/10 px-1 py-[0.5px] text-[9.5px] font-normal">
+                          {activeAccount.label}
+                        </span>
+                      )
                     )}
                   </div>
                   <div

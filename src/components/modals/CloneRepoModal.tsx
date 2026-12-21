@@ -15,7 +15,7 @@ import { ModalShell } from './ModalShell';
 import { Select } from '../ui/Select';
 
 export const CloneRepoModal: React.FC = () => {
-  const { config, setConfig, setActiveModal, refreshRepo, pushToast } = useAppStore();
+  const { config, authRevision, setConfig, setActiveModal, refreshRepo, pushToast } = useAppStore();
 
   const [tab, setTab] = useState<'gitlab' | 'url'>('gitlab');
   const [selectedAccountId, setSelectedAccountId] = useState<string>(
@@ -62,7 +62,7 @@ export const CloneRepoModal: React.FC = () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [tab, account, instance, search, pushToast]);
+  }, [tab, account, instance, search, authRevision, pushToast]);
 
   const repoNameFromUrl = (url: string) => {
     const clean = url.trim().replace(/\/+$/, '').replace(/\.git$/, '');
